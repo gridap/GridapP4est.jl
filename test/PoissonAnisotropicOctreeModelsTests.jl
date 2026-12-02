@@ -90,8 +90,8 @@ module PoissonAnisotropicOctreeModelsTests
 
     uh2dofs=get_free_dof_values(interpolate(u, Uh))
 
-    # println(op.op.matrix.matrix_partition.item_ref[]*uh2dofs.vector_partition.item_ref[]-
-    #         op.op.vector.vector_partition.item_ref[])
+    # println(PartitionedArrays.getany(op.op.matrix.matrix_partition)*PartitionedArrays.getany(uh2dofs.vector_partition)-
+    #         PartitionedArrays.getany(op.op.vector.vector_partition))
     # writevtk(ΩH, "ctrian", cellfields=["uH"=>uH])
     # writevtk(Ωh, "ftrian", cellfields=["uh"=>uh])
 

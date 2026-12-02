@@ -906,7 +906,7 @@ function _is_conforming(model::OctreeDistributedDiscreteModel)
     is_local_conforming=map(model.non_conforming_glue) do ncglue 
          all(x->x==0, ncglue.num_hanging_faces)
     end 
-    reduction(&,is_local_conforming,init=true,destination=:all).item_ref[]
+    PArrays.getany(reduction(&,is_local_conforming,init=true,destination=:all))
 end 
 
 function _generate_local_cell_dof_ids_and_spaces_w_constraints(model::OctreeDistributedDiscreteModel{Dc},
@@ -1014,7 +1014,7 @@ function GridapDistributed.DistributedSingleFieldFESpace(
   return _add_constraints(model, 
                           trian,
                           cell_gids,
-                          Gridap.Arrays.testitem(cell_reffe.item_ref[]), 
+                          Gridap.Arrays.testitem(PArrays.getany(cell_reffe)), 
                           spaces_wo_constraints; 
                           split_own_and_ghost=split_own_and_ghost, 
                           constraint=constraint, 

@@ -397,7 +397,7 @@ end
 
 function fetch_vector_ghost_values_cache(vector_partition,partition)
   cache = PArrays.p_vector_cache(vector_partition,partition)
-  map(reverse,cache)
+  reverse(cache)
 end 
 
 function fetch_vector_ghost_values!(vector_partition,cache)
