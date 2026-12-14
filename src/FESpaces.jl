@@ -908,76 +908,6 @@ function _generate_local_constraints(pXest_refinement_rule_type,
                                 face_subface_ldof_to_cell_ldof)
 end
 
-# Makes the local hanging node constraints consistent across processors, using the 
-# distributed constraints machinery of GridapDistributed (see its `src/Constraints.jl`).
-#
-# The input tables are in the (signed) dof numbering of the unconstrained spaces, and only
-# their OWNED rows are used. In particular, the rows that `generate_constraints` fills with
-# a fake master (hanging faces whose owner face is not in the local portion) are replaced
-# by the rows of their owner whenever the slave is a ghost.
-#
-# Both free and Dirichlet DOFs can be slaves.
-function _generate_distributed_constraints(cell_gids::PRange,
-                                           spaces_wo_constraints,
-                                           sDOF_to_dof,
-                                           sDOF_to_dofs,
-                                           sDOF_to_coeffs)
-    dof_to_DOF = Gridap.FESpaces._dof_to_DOF
-
-    # DOF numbering: Dirichlet dofs "past the end" of the free ones
-    cell_to_DOFs, DOF_is_slave, DOF_to_dof = map(spaces_wo_constraints,sDOF_to_dof) do space, sDOF_to_dof
-        nf = num_free_dofs(space)
-        nd = num_dirichlet_dofs(space)
-        reindex = Gridap.Arrays.PosNegReindex(Int32(1):Int32(nf),Int32(nf+1):Int32(nf+nd))
-        cell_to_DOFs = lazy_map(Gridap.Fields.Broadcasting(reindex),get_cell_dof_ids(space))
-        DOF_is_slave = fill(false,nf+nd)
-        for dof in sDOF_to_dof
-            DOF_is_slave[dof_to_DOF(dof,nf)] = true
-        end
-        DOF_to_dof = vcat(Int32(1):Int32(nf),-(Int32(1):Int32(nd)))
-        return cell_to_DOFs, DOF_is_slave, DOF_to_dof
-    end |> tuple_of_arrays
-
-    sDOF_gids, mfdof_gids, mddof_gids, sDOF_to_DOF, mfdof_to_DOF, mddof_to_DOF, DOF_to_dof =
-        GridapDistributed.generate_constraint_gids(cell_gids,cell_to_DOFs,DOF_is_slave,DOF_to_dof)
-
-    # Rows sorted as the slaves of the distributed numbering, with masters as DOFs
-    sDOF_to_DOFs, sDOF_to_coeffs = map(spaces_wo_constraints,
-                                       sDOF_to_DOF,
-                                       sDOF_to_dof,
-                                       sDOF_to_dofs,
-                                       sDOF_to_coeffs) do space, sDOF_to_DOF, _sDOF_to_dof, _sDOF_to_dofs, _sDOF_to_coeffs
-        nf = num_free_dofs(space)
-        DOF_to_row = zeros(Int32,nf+num_dirichlet_dofs(space))
-        for (row,dof) in enumerate(_sDOF_to_dof)
-            DOF_to_row[dof_to_DOF(dof,nf)] = row
-        end
-        _ptrs = _sDOF_to_dofs.ptrs
-        ptrs = zeros(Int32,length(sDOF_to_DOF)+1)
-        for (sDOF,DOF) in enumerate(sDOF_to_DOF)
-            row = DOF_to_row[DOF]
-            ptrs[sDOF+1] = _ptrs[row+1] - _ptrs[row]
-        end
-        Gridap.Arrays.length_to_ptrs!(ptrs)
-        DOFs = Vector{Int32}(undef,ptrs[end]-1)
-        coeffs = Vector{eltype(_sDOF_to_coeffs.data)}(undef,ptrs[end]-1)
-        for (sDOF,DOF) in enumerate(sDOF_to_DOF)
-            row = DOF_to_row[DOF]
-            for (k,_k) in zip(ptrs[sDOF]:(ptrs[sDOF+1]-1),_ptrs[row]:(_ptrs[row+1]-1))
-                DOFs[k] = dof_to_DOF(_sDOF_to_dofs.data[_k],nf)
-                coeffs[k] = _sDOF_to_coeffs.data[_k]
-            end
-        end
-        return Gridap.Arrays.Table(DOFs,ptrs), Gridap.Arrays.Table(coeffs,ptrs)
-    end |> tuple_of_arrays
-
-    return GridapDistributed.generate_distributed_constraints(
-        sDOF_gids, mfdof_gids, mddof_gids,
-        sDOF_to_DOF, mfdof_to_DOF, mddof_to_DOF, DOF_to_dof,
-        sDOF_to_DOFs, sDOF_to_coeffs
-    )
-end
-
 function _add_constraints(pXest_refinement_rule_type,
                           models,
                           non_conforming_glue, 
@@ -1000,12 +930,17 @@ function _add_constraints(pXest_refinement_rule_type,
                                         non_conforming_glue,
                                         cell_reffe,
                                         spaces_wo_constraints)
+        # Make the local constraints consistent across processors. The tables are in the 
+        # (signed) dof numbering of the unconstrained spaces, and only their OWNED rows are 
+        # used. In particular, the rows that `generate_constraints` fills with a fake master 
+        # (hanging faces whose owner face is not in the local portion) are replaced by the 
+        # rows of their owner whenever the slave is a ghost.
         _, gids, _, mDOF_to_dof, sDOF_to_dof, sDOF_to_mdofs, sDOF_to_coeffs, _ =
-            _generate_distributed_constraints(cell_gids,
-                                              spaces_wo_constraints,
-                                              sDOF_to_dof,
-                                              sDOF_to_dofs,
-                                              sDOF_to_coeffs)
+            GridapDistributed.generate_distributed_constraints(cell_gids,
+                                                               spaces_wo_constraints,
+                                                               sDOF_to_dof,
+                                                               sDOF_to_dofs,
+                                                               sDOF_to_coeffs)
         spaces = map(spaces_wo_constraints,
                      mDOF_to_dof,
                      sDOF_to_dof,
