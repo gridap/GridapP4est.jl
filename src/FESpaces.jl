@@ -866,49 +866,6 @@ function generate_constraints(pXest_refinement_rule_type,
                          face_subface_ldof_to_cell_ldof)
 end
 
-# An auxiliary function which we use in order to generate a version of  
-# get_cell_dof_ids() for FE spaces with linear constraints which is suitable 
-# for the algorithm which generates the global DoFs identifiers
-function fe_space_with_linear_constraints_cell_dof_ids(Uc::FESpaceWithLinearConstraints,sDOF_to_dof)
-    U_cell_dof_ids = Gridap.Arrays.Table(get_cell_dof_ids(Uc.space))
-    ndata = U_cell_dof_ids.ptrs[end] - 1
-    Uc_cell_dof_ids_data = zeros(eltype(U_cell_dof_ids.data), ndata)
-    
-    if (length(U_cell_dof_ids.data)>0)
-       max_negative_minus_one = -maximum(-U_cell_dof_ids.data) - 1
-    else 
-       max_negative_minus_one = 0 
-    end 
-    # max_negative_minus_one can only be zero whenever there are no 
-    # negative values in U_cell_dof_ids.data (i.e., no Dirichlet DoFs)
-    if (max_negative_minus_one==0) 
-        max_negative_minus_one = -1
-    end 
-    n_cells = length(U_cell_dof_ids)
-    n_fdofs = num_free_dofs(Uc.space)
-    n_fmdofs = Uc.n_fmdofs
-    dof_to_sDOF = Dict(val=>key for (key,val) in enumerate(sDOF_to_dof))
-    for cell in 1:n_cells
-        pini = U_cell_dof_ids.ptrs[cell]
-        pend = U_cell_dof_ids.ptrs[cell+1] - 1
-        for p in pini:pend
-            dof = U_cell_dof_ids.data[p]
-            DOF = Gridap.FESpaces._dof_to_DOF(dof, n_fdofs)
-            qini = Uc.DOF_to_mDOFs.ptrs[DOF]
-            qend = Uc.DOF_to_mDOFs.ptrs[DOF+1]-1 
-            if (!haskey(dof_to_sDOF,dof)) # master DoF
-                @assert qend-qini==0
-                mDOF = Uc.DOF_to_mDOFs.data[qini]
-                mdof = Gridap.FESpaces._DOF_to_dof(mDOF, n_fmdofs)
-                Uc_cell_dof_ids_data[p] = mdof
-            else # slave DoF
-                Uc_cell_dof_ids_data[p] = max_negative_minus_one
-            end
-        end
-    end
-    Gridap.Arrays.Table(Uc_cell_dof_ids_data, U_cell_dof_ids.ptrs)
-end
-
 function _is_conforming(non_conforming_glue::AbstractVector{<:NonConformingGlue})
     is_local_conforming=map(non_conforming_glue) do ncglue 
          all(x->x==0, ncglue.num_hanging_faces)
@@ -927,52 +884,99 @@ function _generate_face_subface_ldof_to_cell_ldof(ref_rule, Dc, reffe)
     face_subface_ldof_to_cell_ldof
 end
 
-function _generate_local_cell_dof_ids_and_spaces_w_constraints(pXest_refinement_rule_type,
-                                                               models::AbstractVector{<:DiscreteModel{Dc}},
-                                                               non_conforming_glue,
-                                                               cell_reffe,
-                                                               spaces_wo_constraints;
-                                                               conformity=nothing,
-                                                               kwargs...) where Dc
-    if (_is_conforming(non_conforming_glue) || conformity==:L2 )
-        spaces_w_constraints=spaces_wo_constraints
-        local_cell_dof_ids=map(get_cell_dof_ids,spaces_w_constraints)
-    else 
-        @assert conformity==nothing || conformity!=:L2
-        ref_constraints = _build_constraint_coefficients_matrix_in_ref_space(pXest_refinement_rule_type,
-                                                                             Dc, 
-                                                                             cell_reffe)
-        face_subface_ldof_to_cell_ldof = Vector{Vector{Vector{Vector{Int32}}}}(undef, Dc-1)
-        face_subface_ldof_to_cell_ldof[Dc-1] = 
-              _generate_face_subface_ldof_to_cell_ldof(pXest_refinement_rule_type, Dc-1, Dc, cell_reffe)
-        if (Dc == 3)
-            face_subface_ldof_to_cell_ldof[1] =
-                _generate_face_subface_ldof_to_cell_ldof(pXest_refinement_rule_type, 1, Dc, cell_reffe)
-        end
-
-        sDOF_to_dof, sDOF_to_dofs, sDOF_to_coeffs =
-             generate_constraints(models,
-                                  non_conforming_glue,
-                                  cell_reffe,
-                                  spaces_wo_constraints,
-                                  ref_constraints, 
-                                  face_subface_ldof_to_cell_ldof)
-
-        spaces_w_constraints = map(spaces_wo_constraints,
-            sDOF_to_dof,
-            sDOF_to_dofs,
-            sDOF_to_coeffs) do V, sDOF_to_dof, sDOF_to_dofs, sDOF_to_coeffs
-            @debug "[$(MPI.Comm_rank(MPI.COMM_WORLD))]: fe_space_wo_constraints_cell_dof_ids=$(get_cell_dof_ids(V))"
-            Vc = FESpaceWithLinearConstraints(sDOF_to_dof, sDOF_to_dofs, sDOF_to_coeffs, V)
-        end
-        local_cell_dof_ids = map(spaces_w_constraints,sDOF_to_dof) do Vc,sDOF_to_dof
-            result = fe_space_with_linear_constraints_cell_dof_ids(Vc,sDOF_to_dof)
-            @debug "[$(MPI.Comm_rank(MPI.COMM_WORLD))]: fe_space_with_linear_constraints_cell_dof_ids=$(result)"
-            result
-        end
+# Hanging node constraints, as local tables in the numbering of the unconstrained spaces.
+function _generate_local_constraints(pXest_refinement_rule_type,
+                                     models::AbstractVector{<:DiscreteModel{Dc}},
+                                     non_conforming_glue,
+                                     cell_reffe,
+                                     spaces_wo_constraints) where Dc
+    ref_constraints = _build_constraint_coefficients_matrix_in_ref_space(pXest_refinement_rule_type,
+                                                                         Dc, 
+                                                                         cell_reffe)
+    face_subface_ldof_to_cell_ldof = Vector{Vector{Vector{Vector{Int32}}}}(undef, Dc-1)
+    face_subface_ldof_to_cell_ldof[Dc-1] = 
+          _generate_face_subface_ldof_to_cell_ldof(pXest_refinement_rule_type, Dc-1, Dc, cell_reffe)
+    if (Dc == 3)
+        face_subface_ldof_to_cell_ldof[1] =
+            _generate_face_subface_ldof_to_cell_ldof(pXest_refinement_rule_type, 1, Dc, cell_reffe)
     end
-    return local_cell_dof_ids, spaces_w_constraints
-end 
+    return generate_constraints(models,
+                                non_conforming_glue,
+                                cell_reffe,
+                                spaces_wo_constraints,
+                                ref_constraints, 
+                                face_subface_ldof_to_cell_ldof)
+end
+
+# Makes the local hanging node constraints consistent across processors, using the 
+# distributed constraints machinery of GridapDistributed (see its `src/Constraints.jl`).
+#
+# The input tables are in the (signed) dof numbering of the unconstrained spaces, and only
+# their OWNED rows are used. In particular, the rows that `generate_constraints` fills with
+# a fake master (hanging faces whose owner face is not in the local portion) are replaced
+# by the rows of their owner whenever the slave is a ghost.
+#
+# Both free and Dirichlet DOFs can be slaves.
+function _generate_distributed_constraints(cell_gids::PRange,
+                                           spaces_wo_constraints,
+                                           sDOF_to_dof,
+                                           sDOF_to_dofs,
+                                           sDOF_to_coeffs)
+    dof_to_DOF = Gridap.FESpaces._dof_to_DOF
+
+    # DOF numbering: Dirichlet dofs "past the end" of the free ones
+    cell_to_DOFs, DOF_is_slave, DOF_to_dof = map(spaces_wo_constraints,sDOF_to_dof) do space, sDOF_to_dof
+        nf = num_free_dofs(space)
+        nd = num_dirichlet_dofs(space)
+        reindex = Gridap.Arrays.PosNegReindex(Int32(1):Int32(nf),Int32(nf+1):Int32(nf+nd))
+        cell_to_DOFs = lazy_map(Gridap.Fields.Broadcasting(reindex),get_cell_dof_ids(space))
+        DOF_is_slave = fill(false,nf+nd)
+        for dof in sDOF_to_dof
+            DOF_is_slave[dof_to_DOF(dof,nf)] = true
+        end
+        DOF_to_dof = vcat(Int32(1):Int32(nf),-(Int32(1):Int32(nd)))
+        return cell_to_DOFs, DOF_is_slave, DOF_to_dof
+    end |> tuple_of_arrays
+
+    sDOF_gids, mfdof_gids, mddof_gids, sDOF_to_DOF, mfdof_to_DOF, mddof_to_DOF, DOF_to_dof =
+        GridapDistributed.generate_constraint_gids(cell_gids,cell_to_DOFs,DOF_is_slave,DOF_to_dof)
+
+    # Rows sorted as the slaves of the distributed numbering, with masters as DOFs
+    sDOF_to_DOFs, sDOF_to_coeffs = map(spaces_wo_constraints,
+                                       sDOF_to_DOF,
+                                       sDOF_to_dof,
+                                       sDOF_to_dofs,
+                                       sDOF_to_coeffs) do space, sDOF_to_DOF, _sDOF_to_dof, _sDOF_to_dofs, _sDOF_to_coeffs
+        nf = num_free_dofs(space)
+        DOF_to_row = zeros(Int32,nf+num_dirichlet_dofs(space))
+        for (row,dof) in enumerate(_sDOF_to_dof)
+            DOF_to_row[dof_to_DOF(dof,nf)] = row
+        end
+        _ptrs = _sDOF_to_dofs.ptrs
+        ptrs = zeros(Int32,length(sDOF_to_DOF)+1)
+        for (sDOF,DOF) in enumerate(sDOF_to_DOF)
+            row = DOF_to_row[DOF]
+            ptrs[sDOF+1] = _ptrs[row+1] - _ptrs[row]
+        end
+        Gridap.Arrays.length_to_ptrs!(ptrs)
+        DOFs = Vector{Int32}(undef,ptrs[end]-1)
+        coeffs = Vector{eltype(_sDOF_to_coeffs.data)}(undef,ptrs[end]-1)
+        for (sDOF,DOF) in enumerate(sDOF_to_DOF)
+            row = DOF_to_row[DOF]
+            for (k,_k) in zip(ptrs[sDOF]:(ptrs[sDOF+1]-1),_ptrs[row]:(_ptrs[row+1]-1))
+                DOFs[k] = dof_to_DOF(_sDOF_to_dofs.data[_k],nf)
+                coeffs[k] = _sDOF_to_coeffs.data[_k]
+            end
+        end
+        return Gridap.Arrays.Table(DOFs,ptrs), Gridap.Arrays.Table(coeffs,ptrs)
+    end |> tuple_of_arrays
+
+    return GridapDistributed.generate_distributed_constraints(
+        sDOF_gids, mfdof_gids, mddof_gids,
+        sDOF_to_DOF, mfdof_to_DOF, mddof_to_DOF, DOF_to_dof,
+        sDOF_to_DOFs, sDOF_to_coeffs
+    )
+end
 
 function _add_constraints(pXest_refinement_rule_type,
                           models,
@@ -983,31 +987,37 @@ function _add_constraints(pXest_refinement_rule_type,
                           spaces_wo_constraints;
                           split_own_and_ghost=false, 
                           constraint=nothing,
+                          conformity=nothing,
                           kwargs...
                           )
-    local_cell_dof_ids, spaces_w_constraints = 
-       _generate_local_cell_dof_ids_and_spaces_w_constraints(pXest_refinement_rule_type,
-                                                             models,
-                                                             non_conforming_glue,
-                                                             cell_reffe,
-                                                             spaces_wo_constraints;
-                                                             kwargs...)
-
-    nldofs = map(num_free_dofs,spaces_w_constraints)
-    map(nldofs) do nldof
-         @debug "[$(MPI.Comm_rank(MPI.COMM_WORLD))]: nldof=$(nldof)"
+    if (_is_conforming(non_conforming_glue) || conformity==:L2)
+        spaces = spaces_wo_constraints
+        gids = GridapDistributed.generate_gids(cell_gids,spaces)
+    else
+        sDOF_to_dof, sDOF_to_dofs, sDOF_to_coeffs = 
+            _generate_local_constraints(pXest_refinement_rule_type,
+                                        models,
+                                        non_conforming_glue,
+                                        cell_reffe,
+                                        spaces_wo_constraints)
+        _, gids, _, mDOF_to_dof, sDOF_to_dof, sDOF_to_mdofs, sDOF_to_coeffs, _ =
+            _generate_distributed_constraints(cell_gids,
+                                              spaces_wo_constraints,
+                                              sDOF_to_dof,
+                                              sDOF_to_dofs,
+                                              sDOF_to_coeffs)
+        spaces = map(spaces_wo_constraints,
+                     mDOF_to_dof,
+                     sDOF_to_dof,
+                     sDOF_to_mdofs,
+                     sDOF_to_coeffs,
+                     partition(gids)) do V, mDOF_to_dof, sDOF_to_dof, sDOF_to_mdofs, sDOF_to_coeffs, ids
+            FESpaceWithLinearConstraints(V, mDOF_to_dof, sDOF_to_dof, sDOF_to_mdofs, sDOF_to_coeffs;
+                                         n_fmdofs=local_length(ids))
+        end
     end
-    map(partition(cell_gids)) do indices 
-         @debug "[$(part_id(indices))]: l2g_cell_gids=$(local_to_global(indices))"
-         @debug "[$(part_id(indices))]: l2o_cell_owner=$(local_to_owner(indices))"
-    end
-    gids = GridapDistributed.generate_gids(cell_gids,local_cell_dof_ids,nldofs)
-    map(partition(gids)) do indices 
-         @debug "[$(part_id(indices))]: l2g_dof_gids=$(local_to_global(indices))"
-         @debug "[$(part_id(indices))]: l2o_dof_owner=$(local_to_owner(indices))"
-    end
-    vector_type = GridapDistributed._find_vector_type(spaces_w_constraints,gids; split_own_and_ghost=split_own_and_ghost)
-    space = GridapDistributed.DistributedSingleFieldFESpace(spaces_w_constraints,gids,trian,vector_type)
+    vector_type = GridapDistributed._find_vector_type(spaces,gids; split_own_and_ghost=split_own_and_ghost)
+    space = GridapDistributed.DistributedSingleFieldFESpace(spaces,gids,trian,vector_type)
     return GridapDistributed._add_distributed_constraint(space,cell_reffe,constraint)
 end
 
