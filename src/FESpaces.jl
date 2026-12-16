@@ -390,8 +390,7 @@ end
 function _generate_hanging_faces_owner_face_dofs(num_hanging_faces,
     face_dofs,
     hanging_faces_glue,
-    cell_dof_ids,
-    fake_master_dof_id)
+    cell_dof_ids)
 
     cache = array_cache(cell_dof_ids)
     ptrs = Vector{Int}(undef, num_hanging_faces + 1)
@@ -402,7 +401,9 @@ function _generate_hanging_faces_owner_face_dofs(num_hanging_faces,
           ocell_lface = glue[2]
           ptrs[fid_hanging+1] = ptrs[fid_hanging] + length(face_dofs[ocell_lface])
         else
-          ptrs[fid_hanging+1] = ptrs[fid_hanging] + 1 
+          # The owner face of this hanging face is not in the local portion. The dofs on it are
+          # still constrained, but we do not know their masters: leave the row empty.
+          ptrs[fid_hanging+1] = ptrs[fid_hanging]
         end 
     end
     data_owner_face_dofs = Vector{Int}(undef, ptrs[num_hanging_faces+1] - 1)
@@ -417,13 +418,6 @@ function _generate_hanging_faces_owner_face_dofs(num_hanging_faces,
           for (j, ldof) in enumerate(face_dofs[ocell_lface])
             data_owner_face_dofs[s+j-1] = current_cell_dof_ids[ldof]
           end
-        else 
-          # This scenario corresponds to the case of a hanging face in the global mesh such that its
-          # owner face is not in the local portion of the processor. We need such a dof to be constrained
-          # but the question is by which dof. The fake_master_dof_id provides the dof that satisfies all 
-          # the required preconditions of FESpaceWithLinearConstraints
-          s = ptrs[fid_hanging]
-          data_owner_face_dofs[s] = fake_master_dof_id
         end
     end
     Gridap.Arrays.Table(data_owner_face_dofs, ptrs)
@@ -563,7 +557,7 @@ function _generate_constraints!(Df,
             for (ldof, dof) in enumerate(face_own_dofs[offset+lface])
                 push!(sDOF_to_dof, current_cell_dof_ids[dof])
                 push!(sDOF_to_dofs, hanging_faces_owner_face_dofs[fid_hanging])
-                push!(sDOF_to_coeffs, [1.0])
+                push!(sDOF_to_coeffs, Float64[])
             end
         end 
     end
@@ -648,15 +642,6 @@ function get_face_dofs_permutations(
 end 
 
 
-function _determine_fake_master_dof_id(V::SingleFieldFESpace)
-  if (num_dirichlet_dofs(V) > 0)
-      return -1
-  else
-      @assert num_free_dofs(V) > 0
-      return 1
-  end
-end 
-
 function generate_constraints(models::AbstractVector{<:DiscreteModel{Dc}},
                               non_conforming_glue::AbstractVector{<:NonConformingGlue},
                               cell_reffe,
@@ -715,29 +700,24 @@ function generate_constraints(models::AbstractVector{<:DiscreteModel{Dc}},
         face_own_dofs = Gridap.ReferenceFEs.get_face_own_dofs(cell_reffe)
         face_dofs = Gridap.ReferenceFEs.get_face_dofs(cell_reffe)
 
-        fake_master_dof_id = _determine_fake_master_dof_id(V)
-
         hanging_faces_owner_face_dofs = Vector{Vector{Vector{Int}}}(undef, Dc)
 
         hanging_faces_owner_face_dofs[1] = _generate_hanging_faces_owner_face_dofs(num_hanging_faces[1],
             face_dofs,
             hanging_faces_glue[1],
-            cell_dof_ids,
-            fake_master_dof_id)
+            cell_dof_ids)
 
         if (Dc == 3)
             hanging_faces_owner_face_dofs[2] = _generate_hanging_faces_owner_face_dofs(num_hanging_faces[2],
                 face_dofs,
                 hanging_faces_glue[2],
-                cell_dof_ids,
-                fake_master_dof_id)
+                cell_dof_ids)
         end
 
         hanging_faces_owner_face_dofs[Dc] = _generate_hanging_faces_owner_face_dofs(num_hanging_faces[Dc],
             face_dofs,
             hanging_faces_glue[Dc],
-            cell_dof_ids,
-            fake_master_dof_id)
+            cell_dof_ids)
 
         sDOF_to_dof = Int[]
         sDOF_to_dofs = Vector{Int}[]
@@ -932,15 +912,18 @@ function _add_constraints(pXest_refinement_rule_type,
                                         spaces_wo_constraints)
         # Make the local constraints consistent across processors. The tables are in the 
         # (signed) dof numbering of the unconstrained spaces, and only their OWNED rows are 
-        # used. In particular, the rows that `generate_constraints` fills with a fake master 
-        # (hanging faces whose owner face is not in the local portion) are replaced by the 
-        # rows of their owner whenever the slave is a ghost.
-        _, gids, _, mDOF_to_dof, sDOF_to_dof, sDOF_to_mdofs, sDOF_to_coeffs, _ =
+        # used. In particular, the rows that `generate_constraints` leaves empty (hanging
+        # faces whose owner face is not in the local portion) must belong to ghost slaves,
+        # and are replaced by the rows of their owner.
+        sDOF_gids, gids, _, mDOF_to_dof, sDOF_to_dof, sDOF_to_mdofs, sDOF_to_coeffs, _ =
             GridapDistributed.generate_distributed_constraints(cell_gids,
                                                                spaces_wo_constraints,
                                                                sDOF_to_dof,
                                                                sDOF_to_dofs,
                                                                sDOF_to_coeffs)
+        map(sDOF_to_mdofs, partition(sDOF_gids)) do sDOF_to_mdofs, sDOF_ids
+            Gridap.Helpers.@check all(sDOF -> !isempty(sDOF_to_mdofs[sDOF]), own_to_local(sDOF_ids)) "There are owned hanging dofs without masters."
+        end
         spaces = map(spaces_wo_constraints,
                      mDOF_to_dof,
                      sDOF_to_dof,
