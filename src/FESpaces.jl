@@ -429,26 +429,6 @@ function _generate_hanging_faces_owner_face_dofs(num_hanging_faces,
     Gridap.Arrays.Table(data_owner_face_dofs, ptrs)
 end
 
-function face_dim(num_vertices, num_edges, num_faces, face_lid)
-    if (face_lid <= num_vertices)
-        return 0
-    elseif (face_lid <= num_vertices + num_edges)
-        return 1
-    elseif (face_lid <= num_vertices + num_edges + num_faces)
-        return (num_edges==0 ? 1 : 2)
-    end
-end
-
-function face_lid_within_dim(num_vertices, num_edges, num_faces, face_lid)
-    if (face_lid <= num_vertices)
-        return face_lid
-    elseif (face_lid <= num_vertices + num_edges)
-        return face_lid - num_vertices
-    elseif (face_lid <= num_vertices + num_edges + num_faces)
-        return face_lid - num_vertices - num_edges
-    end
-end
-
 function _restrict_face_dofs_to_face_dim(cell_reffe,Df)
     polytope = get_polytope(cell_reffe)
     first_face = Gridap.ReferenceFEs.get_offset(polytope,Df)+1
@@ -587,9 +567,9 @@ function _generate_constraints!(Df,
             end
         end 
     end
-    @debug "sDOF_to_dof [$(Df)]= $(sDOF_to_dof)"
-    @debug "sDOF_to_dofs [$(Df)]= $(sDOF_to_dofs)"
-    @debug "sDOF_to_coeffs [$(Df)]= $(sDOF_to_coeffs)"
+    @debug "[$(MPI.Comm_rank(MPI.COMM_WORLD))]: sDOF_to_dof [$(Df)]= $(sDOF_to_dof)"
+    @debug "[$(MPI.Comm_rank(MPI.COMM_WORLD))]: sDOF_to_dofs [$(Df)]= $(sDOF_to_dofs)"
+    @debug "[$(MPI.Comm_rank(MPI.COMM_WORLD))]: sDOF_to_coeffs [$(Df)]= $(sDOF_to_coeffs)"
 end
 
 using Gridap.ReferenceFEs
@@ -633,6 +613,10 @@ function get_face_dofs_permutations(reffe::ReferenceFE,d::Integer)
     get_face_dofs_permutations(reffe)[range]
 end
 
+function get_face_dofs_permutations(reffe::GenericLagrangianRefFE{L2Conformity})
+    get_face_own_dofs_permutations(reffe,L2Conformity())
+end
+
 function get_face_dofs_permutations(
          reffe::Gridap.ReferenceFEs.GenericRefFE{<:Gridap.ReferenceFEs.RaviartThomas, Dc},Df::Integer) where Dc
     first_face = get_offset(get_polytope(reffe),Df)
@@ -663,24 +647,24 @@ function get_face_dofs_permutations(
     end
 end 
 
-function _determine_fake_master_dof_id(V::SingleFieldFESpace)
-    if (num_dirichlet_dofs(V) > 0)
-        return -1
-    else
-        @assert num_free_dofs(V) > 0
-        return 1
-    end
 
+function _determine_fake_master_dof_id(V::SingleFieldFESpace)
+  if (num_dirichlet_dofs(V) > 0)
+      return -1
+  else
+      @assert num_free_dofs(V) > 0
+      return 1
+  end
 end 
 
-function generate_constraints(dmodel::GridapDistributed.DistributedDiscreteModel{Dc},
-    spaces_wo_constraints,
-    cell_reffe,
-    ref_constraints,
-    face_subface_ldof_to_cell_ldof) where {Dc}
-
-    non_conforming_glue = dmodel.non_conforming_glue
-    gridap_cell_faces = map(local_views(dmodel.dmodel)) do model
+function generate_constraints(models::AbstractVector{<:DiscreteModel{Dc}},
+                              non_conforming_glue::AbstractVector{<:NonConformingGlue},
+                              cell_reffe,
+                              spaces_wo_constraints,
+                              ref_constraints, 
+                              face_subface_ldof_to_cell_ldof) where Dc
+    
+    gridap_cell_faces = map(models) do model
         topo = Gridap.Geometry.get_grid_topology(model)
         Tuple(Gridap.Geometry.get_faces(topo, Dc, d) for d = 0:Dc-1)
     end
@@ -715,7 +699,7 @@ function generate_constraints(dmodel::GridapDistributed.DistributedDiscreteModel
         hanging_faces_to_lface,
         owner_faces_pindex,
         owner_faces_lids,
-        dmodel.dmodel.models,
+        models,
         spaces_wo_constraints) do gridap_cell_faces,
                                   num_regular_faces,
                                   num_hanging_faces,
@@ -857,133 +841,199 @@ function generate_constraints(dmodel::GridapDistributed.DistributedDiscreteModel
         end
         sDOF_to_dof, Gridap.Arrays.Table(sDOF_to_dofs), Gridap.Arrays.Table(sDOF_to_coeffs)
     end |> tuple_of_arrays
+end 
+
+function generate_constraints(pXest_refinement_rule_type,
+                              reffe,
+                              models::AbstractVector{<:DiscreteModel{Dc}},
+                              non_conforming_glue::AbstractVector{<:NonConformingGlue},
+                              spaces_wo_constraints) where {Dc}
+
+    ref_constraints = _build_constraint_coefficients_matrix_in_ref_space(pXest_refinement_rule_type,
+                                                                         Dc, 
+                                                                         reffe)
+    face_subface_ldof_to_cell_ldof = _generate_face_subface_ldof_to_cell_ldof(pXest_refinement_rule_type,
+                                                                              Dc, 
+                                                                              reffe)
+    basis, reffe_args, reffe_kwargs = reffe
+    polytope = Dc==2 ? QUAD : HEX
+    cell_reffe = ReferenceFE(polytope, basis, reffe_args...; reffe_kwargs...)
+    generate_constraints(models, 
+                         non_conforming_glue, 
+                         cell_reffe, 
+                         spaces_wo_constraints, 
+                         ref_constraints, 
+                         face_subface_ldof_to_cell_ldof)
 end
 
-# An auxiliary function which we use in order to generate a version of  
-# get_cell_dof_ids() for FE spaces with linear constraints which is suitable 
-# for the algorithm which generates the global DoFs identifiers
-function fe_space_with_linear_constraints_cell_dof_ids(Uc::FESpaceWithLinearConstraints,sDOF_to_dof)
-    U_cell_dof_ids = Gridap.Arrays.Table(get_cell_dof_ids(Uc.space))
-    ndata = U_cell_dof_ids.ptrs[end] - 1
-    Uc_cell_dof_ids_data = zeros(eltype(U_cell_dof_ids.data), ndata)
-    
-    if (length(U_cell_dof_ids.data)>0)
-       max_negative_minus_one = -maximum(-U_cell_dof_ids.data) - 1
-    else 
-       max_negative_minus_one = 0 
-    end 
-    # max_negative_minus_one can only be zero whenever there are no 
-    # negative values in U_cell_dof_ids.data (i.e., no Dirichlet DoFs)
-    if (max_negative_minus_one==0) 
-        max_negative_minus_one = -1
-    end 
-    n_cells = length(U_cell_dof_ids)
-    n_fdofs = num_free_dofs(Uc.space)
-    n_fmdofs = Uc.n_fmdofs
-    dof_to_sDOF = Dict(val=>key for (key,val) in enumerate(sDOF_to_dof))
-    for cell in 1:n_cells
-        pini = U_cell_dof_ids.ptrs[cell]
-        pend = U_cell_dof_ids.ptrs[cell+1] - 1
-        for p in pini:pend
-            dof = U_cell_dof_ids.data[p]
-            DOF = Gridap.FESpaces._dof_to_DOF(dof, n_fdofs)
-            qini = Uc.DOF_to_mDOFs.ptrs[DOF]
-            qend = Uc.DOF_to_mDOFs.ptrs[DOF+1]-1 
-            if (!haskey(dof_to_sDOF,dof)) # master DoF
-                @assert qend-qini==0
-                mDOF = Uc.DOF_to_mDOFs.data[qini]
-                mdof = Gridap.FESpaces._DOF_to_dof(mDOF, n_fmdofs)
-                Uc_cell_dof_ids_data[p] = mdof
-            else # slave DoF
-                Uc_cell_dof_ids_data[p] = max_negative_minus_one
-            end
-        end
-    end
-    Gridap.Arrays.Table(Uc_cell_dof_ids_data, U_cell_dof_ids.ptrs)
-end
-
-function _is_conforming(model::OctreeDistributedDiscreteModel)
-    is_local_conforming=map(model.non_conforming_glue) do ncglue 
+function _is_conforming(non_conforming_glue::AbstractVector{<:NonConformingGlue})
+    is_local_conforming=map(non_conforming_glue) do ncglue 
          all(x->x==0, ncglue.num_hanging_faces)
     end 
     reduction(&,is_local_conforming,init=true,destination=:all).item_ref[]
 end 
 
-function _generate_local_cell_dof_ids_and_spaces_w_constraints(model::OctreeDistributedDiscreteModel{Dc},
-                                                               cell_reffe,
-                                                               spaces_wo_constraints;
-                                                               conformity=nothing,
-                                                               kwargs...) where Dc
-    if (_is_conforming(model) || conformity==:L2 )
-        spaces_w_constraints=spaces_wo_constraints
-        local_cell_dof_ids=map(get_cell_dof_ids,spaces_w_constraints)
-    else 
-        @assert conformity==nothing || conformity!=:L2
-        ref_constraints = _build_constraint_coefficients_matrix_in_ref_space(model.pXest_refinement_rule_type,
-                                                                             Dc, 
-                                                                             cell_reffe)
-        face_subface_ldof_to_cell_ldof = Vector{Vector{Vector{Vector{Int32}}}}(undef, Dc-1)
-        face_subface_ldof_to_cell_ldof[Dc-1] = 
-              _generate_face_subface_ldof_to_cell_ldof(model.pXest_refinement_rule_type, Dc-1, Dc, cell_reffe)
-        if (Dc == 3)
-            face_subface_ldof_to_cell_ldof[1] =
-                _generate_face_subface_ldof_to_cell_ldof(model.pXest_refinement_rule_type, 1, Dc, cell_reffe)
-        end
-        sDOF_to_dof, sDOF_to_dofs, sDOF_to_coeffs =
-            generate_constraints(model, 
-                                 spaces_wo_constraints, 
-                                 cell_reffe, 
-                                 ref_constraints, 
-                                 face_subface_ldof_to_cell_ldof)
-        spaces_w_constraints = map(spaces_wo_constraints,
-            sDOF_to_dof,
-            sDOF_to_dofs,
-            sDOF_to_coeffs) do V, sDOF_to_dof, sDOF_to_dofs, sDOF_to_coeffs
-            @debug "[$(MPI.Comm_rank(MPI.COMM_WORLD))]: fe_space_wo_constraints_cell_dof_ids=$(get_cell_dof_ids(V))"
-            Vc = FESpaceWithLinearConstraints(sDOF_to_dof, sDOF_to_dofs, sDOF_to_coeffs, V)
-        end
-        local_cell_dof_ids = map(spaces_w_constraints,sDOF_to_dof) do Vc,sDOF_to_dof
-            result = fe_space_with_linear_constraints_cell_dof_ids(Vc,sDOF_to_dof)
-            @debug "[$(MPI.Comm_rank(MPI.COMM_WORLD))]: fe_space_with_linear_constraints_cell_dof_ids=$(result)"
-            result
-        end
+function _generate_face_subface_ldof_to_cell_ldof(ref_rule, Dc, reffe)
+    face_subface_ldof_to_cell_ldof = Vector{Vector{Vector{Vector{Int32}}}}(undef, Dc - 1)
+    face_subface_ldof_to_cell_ldof[Dc - 1] =
+        _generate_face_subface_ldof_to_cell_ldof(ref_rule, Dc - 1, Dc, reffe)
+    if (Dc == 3)
+        face_subface_ldof_to_cell_ldof[1] =
+            _generate_face_subface_ldof_to_cell_ldof(ref_rule, 1, Dc, reffe)
     end
-    return local_cell_dof_ids, spaces_w_constraints
-end 
+    face_subface_ldof_to_cell_ldof
+end
 
-function _add_constraints(model,
+# Hanging node constraints, as local tables in the numbering of the unconstrained spaces.
+function _generate_local_constraints(pXest_refinement_rule_type,
+                                     models::AbstractVector{<:DiscreteModel{Dc}},
+                                     non_conforming_glue,
+                                     cell_reffe,
+                                     spaces_wo_constraints) where Dc
+    ref_constraints = _build_constraint_coefficients_matrix_in_ref_space(pXest_refinement_rule_type,
+                                                                         Dc, 
+                                                                         cell_reffe)
+    face_subface_ldof_to_cell_ldof = Vector{Vector{Vector{Vector{Int32}}}}(undef, Dc-1)
+    face_subface_ldof_to_cell_ldof[Dc-1] = 
+          _generate_face_subface_ldof_to_cell_ldof(pXest_refinement_rule_type, Dc-1, Dc, cell_reffe)
+    if (Dc == 3)
+        face_subface_ldof_to_cell_ldof[1] =
+            _generate_face_subface_ldof_to_cell_ldof(pXest_refinement_rule_type, 1, Dc, cell_reffe)
+    end
+    return generate_constraints(models,
+                                non_conforming_glue,
+                                cell_reffe,
+                                spaces_wo_constraints,
+                                ref_constraints, 
+                                face_subface_ldof_to_cell_ldof)
+end
+
+function _add_constraints(pXest_refinement_rule_type,
+                          models,
+                          non_conforming_glue, 
                           trian,
                           cell_gids,
                           cell_reffe,
                           spaces_wo_constraints;
                           split_own_and_ghost=false, 
                           constraint=nothing,
+                          conformity=nothing,
                           kwargs...
                           )
-    local_cell_dof_ids, spaces_w_constraints = 
-       _generate_local_cell_dof_ids_and_spaces_w_constraints(model,
-                                                             cell_reffe,
-                                                             spaces_wo_constraints;
-                                                             kwargs...)
-
-    nldofs = map(num_free_dofs,spaces_w_constraints)
-    map(nldofs) do nldof
-         @debug "[$(MPI.Comm_rank(MPI.COMM_WORLD))]: nldof=$(nldof)"
+    if (_is_conforming(non_conforming_glue) || conformity==:L2)
+        spaces = spaces_wo_constraints
+        gids = GridapDistributed.generate_gids(cell_gids,spaces)
+    else
+        sDOF_to_dof, sDOF_to_dofs, sDOF_to_coeffs = 
+            _generate_local_constraints(pXest_refinement_rule_type,
+                                        models,
+                                        non_conforming_glue,
+                                        cell_reffe,
+                                        spaces_wo_constraints)
+        # Make the local constraints consistent across processors. The tables are in the 
+        # (signed) dof numbering of the unconstrained spaces, and only their OWNED rows are 
+        # used. In particular, the rows that `generate_constraints` fills with a fake master 
+        # (hanging faces whose owner face is not in the local portion) are replaced by the 
+        # rows of their owner whenever the slave is a ghost.
+        _, gids, _, mDOF_to_dof, sDOF_to_dof, sDOF_to_mdofs, sDOF_to_coeffs, _ =
+            GridapDistributed.generate_distributed_constraints(cell_gids,
+                                                               spaces_wo_constraints,
+                                                               sDOF_to_dof,
+                                                               sDOF_to_dofs,
+                                                               sDOF_to_coeffs)
+        spaces = map(spaces_wo_constraints,
+                     mDOF_to_dof,
+                     sDOF_to_dof,
+                     sDOF_to_mdofs,
+                     sDOF_to_coeffs,
+                     partition(gids)) do V, mDOF_to_dof, sDOF_to_dof, sDOF_to_mdofs, sDOF_to_coeffs, ids
+            FESpaceWithLinearConstraints(V, mDOF_to_dof, sDOF_to_dof, sDOF_to_mdofs, sDOF_to_coeffs;
+                                         n_fmdofs=local_length(ids))
+        end
     end
-    map(partition(cell_gids)) do indices 
-         @debug "[$(part_id(indices))]: l2g_cell_gids=$(local_to_global(indices))"
-         @debug "[$(part_id(indices))]: l2o_cell_owner=$(local_to_owner(indices))"
-    end
-    gids = GridapDistributed.generate_gids(cell_gids,local_cell_dof_ids,nldofs)
-    map(partition(gids)) do indices 
-         @debug "[$(part_id(indices))]: l2g_dof_gids=$(local_to_global(indices))"
-         @debug "[$(part_id(indices))]: l2o_dof_owner=$(local_to_owner(indices))"
-    end
-    vector_type = GridapDistributed._find_vector_type(spaces_w_constraints,gids; split_own_and_ghost=split_own_and_ghost)
-    space = GridapDistributed.DistributedSingleFieldFESpace(spaces_w_constraints,gids,trian,vector_type)
+    vector_type = GridapDistributed._find_vector_type(spaces,gids; split_own_and_ghost=split_own_and_ghost)
+    space = GridapDistributed.DistributedSingleFieldFESpace(spaces,gids,trian,vector_type)
     return GridapDistributed._add_distributed_constraint(space,cell_reffe,constraint)
+end
+
+function Gridap.FESpaces.FESpace(
+            _dtrian::GridapDistributed.DistributedTriangulation{Dc,Dp,A,<:OctreeDistributedDiscreteModel{Dc,Dp}}, 
+            args...; 
+            kwargs...) where {Dc, Dp, A}
+    model = get_background_model(_dtrian) 
+    # If the triangulation covers all faces of the background model,
+    # then we can simply reuse the existing local models and non_conforming_glue
+    # We should still preserve the post-condition that the returned model has 
+    # the INTERIOR_BOUNDARY_TAG tag on its face_labeling
+    covers_all_faces = GridapDistributed._covers_all_faces(model,_dtrian)
+    if covers_all_faces
+        return Gridap.FESpaces.FESpace(model, args...; kwargs...)
+    else
+        _create_distributed_single_field_fe_space_with_trian_octree_model(_dtrian, args...; kwargs...)
+    end 
+end
+
+function  _create_distributed_single_field_fe_space_with_trian_octree_model(_dtrian, reffe; kwargs...)
+   model = get_background_model(_dtrian)
+   trian = GridapDistributed.add_ghost_cells(_dtrian)
+   cell_gids = GridapDistributed.generate_cell_gids(trian)
+   models, non_conforming_glue = 
+       _generate_active_models_and_non_conforming_glue(model.pXest_type,
+                                                       model.pXest_refinement_rule_type,
+                                                       trian,
+                                                       cell_gids,
+                                                       model.non_conforming_glue)
+   cell_reffe = map(models) do model
+       ReferenceFE(model,reffe)
+   end
+   _create_distributed_single_field_fe_space_with_trian_octree_model(model.pXest_refinement_rule_type,
+                                                                     models,
+                                                                     non_conforming_glue,
+                                                                     trian,
+                                                                     cell_gids,
+                                                                     cell_reffe;
+                                                                     kwargs...)
 end 
 
+function _create_distributed_single_field_fe_space_with_trian_octree_model(pXest_refinement_rule_type,
+                                                                           models,
+                                                                           non_conforming_glue,
+                                                                           trian,
+                                                                           cell_gids::PRange,
+                                                                           cell_reffe::AbstractArray;
+                                                                           split_own_and_ghost=false, 
+                                                                           constraint=nothing,
+                                                                           conformity=nothing,
+                                                                           kwargs...)
+  conf = map(cell_reffe) do cell_reffe
+    Conformity(Gridap.Arrays.testitem(cell_reffe),conformity)
+  end |> PArrays.getany
+
+  # Same split as GridapDistributed: a reference FE whose change of basis needs
+  # more than a rank-local view has it computed for the whole distributed model,
+  # any other one is built from the local view alone.
+  spaces_wo_constraints = 
+    if GridapDistributed.needs_distributed_cell_bases_changes(cell_reffe,conf)
+      model = GridapDistributed.DistributedDiscreteModel(models, cell_gids)
+      GridapDistributed._nonlocal_spaces(model,trian,cell_reffe,conf;kwargs...)
+    else
+      map(models,local_views(trian),cell_reffe) do model, trian, cell_reffe
+        FESpace(model,cell_reffe;trian,conformity=conf,kwargs...)
+      end
+    end
+
+  return _add_constraints(pXest_refinement_rule_type,
+                          models,
+                          non_conforming_glue, 
+                          trian,
+                          cell_gids,
+                          Gridap.Arrays.testitem(cell_reffe.item_ref[]), 
+                          spaces_wo_constraints; 
+                          split_own_and_ghost=split_own_and_ghost, 
+                          constraint=constraint, 
+                          conformity=conformity,
+                          kwargs...)    
+end
 
 function GridapDistributed.DistributedSingleFieldFESpace(
   model::OctreeDistributedDiscreteModel, # Active model, not bg model
@@ -1011,7 +1061,9 @@ function GridapDistributed.DistributedSingleFieldFESpace(
       end
     end
 
-  return _add_constraints(model, 
+  return _add_constraints(model.pXest_refinement_rule_type,
+                          local_views(model.dmodel),
+                          model.non_conforming_glue, 
                           trian,
                           cell_gids,
                           Gridap.Arrays.testitem(cell_reffe.item_ref[]), 
@@ -1021,4 +1073,3 @@ function GridapDistributed.DistributedSingleFieldFESpace(
                           conformity=conformity,
                           kwargs...)
 end
-
