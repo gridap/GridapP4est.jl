@@ -2354,9 +2354,92 @@ end
 
 ### Machinery required to build a FESpace out of a triangulation ###
 
-function _generate_non_conforming_glue_and_cell_faces(pXest_refinement_rule, trian, non_conforming_glue_old)
+# Bit of the face `lface` of dimension `d` in the hanging code of a cell
+function _hanging_code_bit(Dc,d,lface)
+    offset = 0
+    d > 0 && (offset += num_cell_vertices(Val{Dc}))
+    d > 1 && (offset += num_cell_edges(Val{Dc}))
+    one(Int32) << (offset+lface-1)
+end
+
+# For each cell of the triangulation, a bit mask with the faces of the cell (vertices, edges,
+# facets) that are hanging IN THE TRIANGULATION. This is, a face that is hanging in the
+# background model is still hanging iff there is a cell of the triangulation around its owner
+# face. Same idea as the `face_code` of p4est (see `generate_cell_faces_and_non_conforming_glue`).
+#
+# A processor sees all the cells around the owner faces of its OWNED cells, since they
+# all touch the owned cell. This is not true for ghost cells, whose code is therefore
+# fetched from the processor that owns them.
+function _generate_hanging_codes(trian, trian_cell_gids, non_conforming_glue)
+    hanging_codes = map(local_views(trian),
+                        partition(trian_cell_gids),
+                        non_conforming_glue) do trian, cell_ids, non_conforming_glue
+        model = get_background_model(trian)
+        Dc = num_cell_dims(model)
+        topology = get_grid_topology(model)
+        glue = get_glue(trian, Val{Dc}())
+        tface_to_mface = glue.tface_to_mface
+        mface_to_tface = glue.mface_to_tface
+        nv, ne, nf = num_cell_vertices(Val{Dc}), (Dc==3 ? num_cell_edges(Val{Dc}) : 0), num_cell_faces(Val{Dc})
+
+        hanging_codes = zeros(Int32, length(tface_to_mface))
+        for d = 0:Dc-1
+            # For each hanging face of the background model: 1 if still hanging, 0 if not,
+            # -1 if its owner face is not local
+            hanging_face_status = fill(Int8(-1), non_conforming_glue.num_hanging_faces[d+1])
+            for owner_d = max(d,1):Dc-1
+                _fill_hanging_face_status!(hanging_face_status,
+                                           non_conforming_glue.hanging_faces_glue[d+1],
+                                           owner_d, nv, ne, nf,
+                                           get_faces(topology, Dc, owner_d),
+                                           get_faces(topology, owner_d, Dc),
+                                           mface_to_tface)
+            end
+            _add_to_hanging_codes!(hanging_codes,
+                                   own_to_local(cell_ids),
+                                   tface_to_mface,
+                                   get_faces(topology, Dc, d),
+                                   non_conforming_glue.num_regular_faces[d+1],
+                                   hanging_face_status,
+                                   _hanging_code_bit(Dc, d, 1))
+        end
+        hanging_codes
+    end
+    cache = fetch_vector_ghost_values_cache(hanging_codes, partition(trian_cell_gids))
+    fetch_vector_ghost_values!(hanging_codes, cache) |> wait
+    return hanging_codes
+end
+
+function _fill_hanging_face_status!(hanging_face_status, hanging_faces_glue, owner_d, nv, ne, nf,
+                                    cell_to_faces, face_to_cells, mface_to_tface)
+    for fid_hanging in eachindex(hanging_face_status)
+        ocell, ocell_lface, _ = hanging_faces_glue[fid_hanging]::Tuple{Int,Int,Int}
+        (ocell > 0 && face_dim(nv, ne, nf, ocell_lface) == owner_d) || continue
+        lface = face_lid_within_dim(nv, ne, nf, ocell_lface)
+        owner_face = cell_to_faces.data[cell_to_faces.ptrs[ocell]+lface-1]
+        cells_around = view(face_to_cells.data, face_to_cells.ptrs[owner_face]:face_to_cells.ptrs[owner_face+1]-1)
+        hanging_face_status[fid_hanging] = any(cell -> mface_to_tface[cell] > 0, cells_around)
+    end
+end
+
+function _add_to_hanging_codes!(hanging_codes, tcells, tface_to_mface, cell_to_faces,
+                                num_regular_faces, hanging_face_status, first_bit)
+    for tcell in tcells
+        mcell = tface_to_mface[tcell]
+        for (i, p) in enumerate(cell_to_faces.ptrs[mcell]:cell_to_faces.ptrs[mcell+1]-1)
+            fid_hanging = cell_to_faces.data[p] - num_regular_faces
+            fid_hanging > 0 || continue
+            status = hanging_face_status[fid_hanging]
+            @assert status >= 0 "The owner face of a hanging face of an owned cell must be local"
+            status == 1 && (hanging_codes[tcell] |= first_bit << (i-1))
+        end
+    end
+end
+
+function _generate_non_conforming_glue_and_cell_faces(pXest_refinement_rule, trian, trian_cell_gids, non_conforming_glue_old)
+    hanging_codes = _generate_hanging_codes(trian, trian_cell_gids, non_conforming_glue_old)
     non_conforming_glue_new, cell_faces_new = 
-      map(local_views(trian), non_conforming_glue_old) do trian, non_conforming_glue_old
+      map(local_views(trian), non_conforming_glue_old, hanging_codes) do trian, non_conforming_glue_old, hanging_codes
         model = get_background_model(trian)
         Dcm = num_cell_dims(model)
         cell_reffes = Gridap.Geometry.get_reffes(model)
@@ -2400,7 +2483,9 @@ function _generate_non_conforming_glue_and_cell_faces(pXest_refinement_rule, tri
                                               num_cell_edges,
                                               num_cell_faces,
                                               Dcm,
-                                              pXest_refinement_rule)
+                                              pXest_refinement_rule,
+                                              d,
+                                              hanging_codes)
 
             # Locate for each hanging facet a cell to which it belongs 
             # and local position within that cell 
@@ -2640,7 +2725,7 @@ function _generate_active_models_and_non_conforming_glue(
         Dcm = num_cell_dims(model)
            
         non_conforming_glue_new, cell_faces_new = 
-              _generate_non_conforming_glue_and_cell_faces(pXest_refinement_rule, trian, non_conforming_glue_old)
+              _generate_non_conforming_glue_and_cell_faces(pXest_refinement_rule, trian, trian_cell_gids, non_conforming_glue_old)
 
         cell_corner_lids = map(cell_faces_new) do cell_faces_new
            cell_faces_new[1]
@@ -2734,14 +2819,18 @@ function _generate_new_cell_faces_and_glue(cell_faces_old,
                                            num_cell_edges,
                                            num_cell_faces,
                                            D,
-                                           pXest_refinement_rule_type)
+                                           pXest_refinement_rule_type,
+                                           d,
+                                           hanging_codes)
      num_regular_faces_new = 0
      num_hanging_faces_new = 0
      old2new = Dict{Int,Int}()
      ocell_new = Dict{Int,Tuple{Int,Int,Int}}()
-     for mface in tface_to_mface
-        for face_id_in_mface in cell_faces_old[mface]
-            if face_id_in_mface <= num_regular_faces_old 
+     for (tface, mface) in enumerate(tface_to_mface)
+        for (lface_in_mface, face_id_in_mface) in enumerate(cell_faces_old[mface])
+            # Regular in the background model, or hanging from a face that is no longer there
+            if face_id_in_mface <= num_regular_faces_old ||
+               iszero(hanging_codes[tface] & _hanging_code_bit(D, d, lface_in_mface))
                 if !(face_id_in_mface in keys(old2new))
                    num_regular_faces_new += 1
                    old2new[face_id_in_mface] = num_regular_faces_new
@@ -2817,16 +2906,17 @@ function _generate_new_cell_faces_and_glue(cell_faces_old,
                         end
                       end
                       if !active_cell_found
+                        # The face is hanging, but the cells of the triangulation around its
+                        # owner face are in another processor
                         if !(face_id_in_mface in keys(old2new))
-                          num_regular_faces_new += 1
-                          old2new[face_id_in_mface] = num_regular_faces_new
+                          num_hanging_faces_new += 1
+                          old2new[face_id_in_mface] = -num_hanging_faces_new
+                          ocell_new[face_id_in_mface] = (-1, -1, -1)
                         end
                       end
                     end
                 else
-                    # We arbitrarily decide that this hanging face remains hanging
-                    # although we are not certain. In any case, this should not affect
-                    # the consistency of the algorithm 
+                    # The face is hanging, but its owner face is in another processor
                     if !(face_id_in_mface in keys(old2new))
                          num_hanging_faces_new += 1
                          old2new[face_id_in_mface] = -num_hanging_faces_new
@@ -2851,7 +2941,7 @@ function _generate_new_cell_faces_and_glue(cell_faces_old,
                   hanging_faces_glue_new[-fid_hanging_new] = (mocell, lface, subface) 
                 elseif haskey(ocell_new,fid_old)
                   cell, cell_lface, cell_lface_subface = ocell_new[fid_old]
-                  tocell = mface_to_tface[cell]
+                  tocell = cell < 0 ? cell : mface_to_tface[cell]
                   hanging_faces_glue_new[-fid_hanging_new] = (tocell, cell_lface, cell_lface_subface)
                 else
                   tocell = mface_to_tface[mocell]
